@@ -1,0 +1,8 @@
+name: ginibre
+n_sequences: 500
+n_events: 64
+n_marks: 4
+observation_window: 1.0
+train_fraction: 0.8
+val_fraction: 0.1
+seed: 0

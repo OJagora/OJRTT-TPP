@@ -1,0 +1,5 @@
+name: janossy_gnn
+node_in_dim: 6
+edge_in_dim: 3
+hidden_dim: 128
+num_layers: 4

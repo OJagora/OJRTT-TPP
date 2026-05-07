@@ -1,0 +1,20 @@
+batch_size: 32
+num_workers: 0
+max_epochs: 60
+lr: 3.0e-4
+weight_decay: 1.0e-5
+gradient_clip_val: 1.0
+precision: 32
+accelerator: auto
+devices: 1
+pipeline: janossy_regression
+# Radius of the Ginibre disk used in Janossy formulas.
+disk_radius: 1.0
+# Keeps alpha-determinant exact computation tractable (factorial complexity).
+max_config_size: 7
+scheduler:
+  name: cosine
+  warmup_steps: 100
+sampler:
+  steps: 50
+  predictor: euler

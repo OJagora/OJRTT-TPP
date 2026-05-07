@@ -1,0 +1,10 @@
+name: custom_process
+description: Birth-death noising with unit disk coordinate constraints for Ginibre.
+kill_probability: 1
+birth_rate: 1
+# Mean inter-arrival ~ observation_window / n_events = 1.0 / 64 ≈ 0.016
+birth_time_scale: 0.016
+# Births are constrained to the unit disk ([-1,1]x[-1,1] triggers disk sampling).
+birth_coord_min: [-1.0, -1.0]
+birth_coord_max: [1.0, 1.0]
+eps: 1.0e-4
