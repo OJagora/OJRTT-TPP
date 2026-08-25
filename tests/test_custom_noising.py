@@ -64,7 +64,12 @@ def test_custom_noising_perturb_point_cloud_compact_mode_returns_only_alive_poin
         dtype=torch.float32,
     )
     alive_mask = torch.tensor([[True, False, False, False]])
-    t = torch.tensor([0.5], dtype=torch.float32)
+    # t must be small enough that survival is certain in practice: this test is
+    # about compact mode dropping dead padding slots, not about the killing.
+    # At t = 0.5 the single alive point survives with probability e^{-0.5} = 0.61,
+    # so the assertions below depended on the torch RNG stream and broke across
+    # torch versions even with manual_seed(0). Survival here is 1 - 1e-9.
+    t = torch.tensor([1.0e-9], dtype=torch.float32)
 
     noisy_coords, noisy_alive, born_mask = process.perturb_point_cloud(
         spatial_coords,

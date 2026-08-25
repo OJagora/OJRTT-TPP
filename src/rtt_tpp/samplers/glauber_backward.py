@@ -3,9 +3,23 @@ backward_simulation.py
 ======================
 Implements the backward Ginibre-Glauber process (thinning-based).
 
-Backward rates (from notes page 5):
+Backward rates:
     b_bar_t(x, η) = (1−e^{−t})σ(x) + E_{I~Π}[δ_t(x,I)  | X_t=η]
-    d_bar_t(x, η) = 1 / [(1−e^{−t})σ(x) + E_{I~Π}[δ_t(x,I) | X_t=η\{x}]]
+    d_bar_t(x, η) = σ(x) / [(1−e^{−t})σ(x) + E_{I~Π}[δ_t(x,I) | X_t=η\{x}]]
+
+CORRECTION (σ in the death rate).  The forward process kills each point at
+rate 1 and gives birth at rate σ(x)dx.  Reversing a birth-death process
+exchanges the two: the backward birth rate is (forward death rate) × the
+Papangelou intensity c_t(x,η) of q_t, i.e. 1 · c_t(x,η); the backward death
+rate is (forward birth rate) / c_t(x,η\{x}), i.e. σ(x) / c_t(x,η\{x}).  The
+earlier code dropped the σ(x) factor, which is 1 only if the reference Poisson
+has unit intensity — here σ = N/(πR²) = 1/π on D(0,√N), so every death rate
+was inflated by a factor π.  This is the (2.5) vs (2.9) discrepancy in the
+notes; the reversal argument settles it in favour of (2.5).
+
+An exact scorer is available: see ``make_oracle_backward_score_fn`` below and
+``rtt_tpp.noising.oracle``.  Run the identical sampler with it to obtain
+ground-truth backward dynamics.
 
 where
     δ_t(x,I) = det_α_t(Jan_{I∪{x}}) / det_α_t(Jan_I)   (α-det ratio, eq 3.1)
@@ -37,6 +51,7 @@ from dataclasses import dataclass, field
 
 from rtt_tpp.janossy_graph import NODE_FEAT_DIM, build_adjacency, build_edge_features, build_node_features
 from rtt_tpp.noising.janossy_core import GinibreDisk
+from rtt_tpp.noising.oracle import GinibreOracle, OracleScoreFn, make_oracle_score_fn
 from rtt_tpp.models.janossy_gnn_predictor import JanossyGNNPredictor
 
 
@@ -401,11 +416,34 @@ def make_gnn_score_fn(
     )
 
 
+def make_oracle_backward_score_fn(
+    gd: GinibreDisk,
+    N: int,
+    t_min: float = 1.0e-2,
+) -> OracleScoreFn:
+    """Exact score function: no network, no Monte Carlo.
+
+    Running :func:`thinning_backward` with this scorer produces the *ground
+    truth* backward dynamics of the Ginibre-Glauber diffusion, which is what
+    makes the Ginibre experiment an oracle: same sampler, same thinning scheme,
+    same t_min, the only difference being an exact score.  Any gap between
+    these samples and those of a trained model is then attributable to the
+    learned score alone.
+
+    ``t_min`` should match the ``thinning_backward`` stopping time: the finite
+    Ginibre ensemble is a projection DPP and the Janossy kernel diverges at
+    t = 0 (see :mod:`rtt_tpp.noising.oracle`).
+    """
+    return make_oracle_score_fn(gd, n_points=N, t_min=t_min)
+
+
 def load_gnn_score_fn(
     checkpoint_path: str | Path,
     max_eta: int,
     device: str = "cpu",
     timing_stats: Optional[TimingStats] = None,
+    hidden_dim: Optional[int] = None,
+    num_layers: Optional[int] = None,
 ) -> GNNScoreAdapter:
     """Load a trained Janossy GNN checkpoint and wrap it as a :class:`GNNScoreAdapter`."""
     print(f"  [debug] torch.cuda.is_available() = {torch.cuda.is_available()}")
@@ -421,14 +459,33 @@ def load_gnn_score_fn(
         if key.startswith("model.")
     }
 
+    # Infer the architecture from the checkpoint rather than hard-coding it:
+    # hidden_dim and num_layers were pinned at 128/4 here, so any run trained
+    # at another width failed to load with a wall of shape mismatches.
+    if hidden_dim is None:
+        w = model_state.get("readout.0.weight")
+        if w is None:
+            raise KeyError("checkpoint has no readout.0.weight; cannot infer hidden_dim")
+        hidden_dim = int(w.shape[0])
+    if num_layers is None:
+        idxs = {
+            int(k.split(".")[1])
+            for k in model_state
+            if k.startswith("layers.") and k.split(".")[1].isdigit()
+        }
+        num_layers = (max(idxs) + 1) if idxs else 4
+
     model = JanossyGNNPredictor(
         node_in_dim=NODE_FEAT_DIM,
         edge_in_dim=3,
-        hidden_dim=128,
-        num_layers=4,
+        hidden_dim=int(hidden_dim),
+        num_layers=int(num_layers),
     )
     model.load_state_dict(model_state)
-    print(f"  [debug] loaded checkpoint into JanossyGNNPredictor(node_in_dim={NODE_FEAT_DIM}, hidden_dim=128, num_layers=4)")
+    print(
+        f"  [debug] loaded checkpoint into JanossyGNNPredictor("
+        f"node_in_dim={NODE_FEAT_DIM}, hidden_dim={hidden_dim}, num_layers={num_layers})"
+    )
     return make_gnn_score_fn(
         model,
         max_eta=max_eta,
@@ -457,20 +514,23 @@ def death_rate(gd: GinibreDisk, eta: np.ndarray, x: complex,
                t: float, N: int, R: float,
                score_fn: ScoreFn) -> float:
     """
-    d_bar_t(x, η) = 1 / [(1−e^{−t})σ(x) + E[δ_t(x,I)|X_t=η\\{x}]]
+    d_bar_t(x, η) = σ(x) / [(1−e^{−t})σ(x) + E[δ_t(x,I)|X_t=η\\{x}]]
+
+    See the module docstring for the σ(x) numerator (it is *not* 1 here).
     """
     if len(eta) == 0 or x not in eta:
         return 0.0
     eta_minus = eta[eta != x]
-    free  = (1.0 - np.exp(-t)) * sigma(x, N, R)
+    sig   = sigma(x, N, R)
+    free  = (1.0 - np.exp(-t)) * sig
     learned = score_fn(gd, eta_minus, x, t, True)
     denom = free + max(learned, 0.0)
-    return 1.0 / denom if denom > 1e-30 else 0.0
+    return sig / denom if denom > 1e-30 else 0.0
 
 
 def _compute_all_rates_batched(
     gd:        GinibreDisk,
-    score_fn:  GNNScoreAdapter,
+    score_fn,          # anything exposing .batch_scores (GNNScoreAdapter, OracleScoreFn)
     eta:       np.ndarray,
     cands:     np.ndarray,
     t:         float,
@@ -511,11 +571,12 @@ def _compute_all_rates_batched(
     free_births = one_minus_et * sigma_arr(cands, N, R).astype(np.float32)
     b_vals      = free_births + birth_scores                # already ≥ 0
 
-    # ── death rates: d_bar = 1 / ((1-e^{-t}) σ(z) + score) ─────────────
+    # ── death rates: d_bar = σ(z) / ((1-e^{-t}) σ(z) + score) ──────────
     if len(eta) > 0:
-        free_deaths = one_minus_et * sigma_arr(eta, N, R).astype(np.float32)
+        sig_eta     = sigma_arr(eta, N, R).astype(np.float64)
+        free_deaths = one_minus_et * sig_eta
         denoms      = free_deaths + death_scores
-        d_vals      = np.where(denoms > 1e-30, 1.0 / denoms, 0.0)
+        d_vals      = np.where(denoms > 1e-30, sig_eta / np.maximum(denoms, 1e-30), 0.0)
     else:
         d_vals = np.array([], dtype=np.float32)
 
@@ -539,7 +600,7 @@ def all_rates(gd: GinibreDisk, eta: np.ndarray,
         'total'        : float
     """
     area = np.pi * R**2
-    if isinstance(score_fn, GNNScoreAdapter):
+    if hasattr(score_fn, "batch_scores"):
         b, d = _compute_all_rates_batched(gd, score_fn, eta, birth_locs, t, N, R)
     else:
         b = np.array([birth_rate(gd, eta, x, t, N, R, score_fn) for x in birth_locs])
@@ -573,6 +634,7 @@ def thinning_backward(
     n_birth_proposals: int = 100,
     dt_max: float = 0.05,
     max_steps: Optional[int] = None,
+    t_min: float = 1.0e-6,
     progress_every: Optional[int] = None,
     timing_every: Optional[int] = None,
     rng: Optional[np.random.Generator] = None,
@@ -596,7 +658,17 @@ def thinning_backward(
     Original : 2 × (n_birth_proposals + |η|)   individual batch-1 forward passes
     Optimised: 2                                 batched forward passes
     """
-    use_batched = isinstance(score_fn, GNNScoreAdapter)
+    # Any scorer exposing .batch_scores gets the batched path: the trained GNN
+    # (one forward pass per step) and the exact oracle (one matrix factorisation
+    # per step, since OracleScoreFn groups its queries by configuration).
+    use_batched = hasattr(score_fn, "batch_scores")
+
+    # The exact scorer refuses to evaluate below its own t_min (the Janossy
+    # kernel of a projection DPP diverges at t = 0); honour it here rather than
+    # blowing up mid-trajectory.
+    _oracle = getattr(score_fn, "oracle", None)
+    if _oracle is not None:
+        t_min = max(float(t_min), float(_oracle.t_min))
 
     if rng is None:
         rng = np.random.default_rng()
@@ -616,7 +688,7 @@ def thinning_backward(
     step             = 0
     score_diagnostics: dict = {}
 
-    while t > 1e-6:
+    while t > t_min:
         step_t0 = perf_counter()
         step   += 1
         if max_steps is not None and step > max_steps:
@@ -675,8 +747,15 @@ def thinning_backward(
         # ── Step 3: candidate waiting time ───────────────────────────────
         step3_t0 = perf_counter()
         tau      = rng.exponential(1.0 / Lambda_bar)
-        tau      = min(tau, dt_max, t)
-        t_new    = t - tau
+        # Clamp to t_min, not to 0: the acceptance step below re-evaluates the
+        # rates at t_new, so letting t_new fall below the stopping time queries
+        # the score outside its valid range (and, with the exact oracle, past
+        # the projection-DPP divergence at t = 0). The loop guard alone is not
+        # enough -- it only sees t, never t_new.
+        tau      = min(tau, dt_max, max(t - t_min, 0.0))
+        # max(...) rather than t - tau: rounding in the subtraction can land a
+        # few ulps below t_min, which the exact scorer rejects outright.
+        t_new    = max(t - tau, t_min)
         timing_stats.step3_waiting_time += perf_counter() - step3_t0
 
         # ── Step 5: acceptance ───────────────────────────────────────────
@@ -781,7 +860,7 @@ def generate_samples(
 
 if __name__ == "__main__":
     import sys
-    sys.path.insert(0, "src/rtt_tpp/")
+    sys.path.insert(0, "src")
     from rtt_tpp.noising.janossy_core import GinibreDisk
     from rtt_tpp.data.datasets.ginibre import _sample_ginibre_eigenvalues
     import matplotlib.pyplot as plt
@@ -807,11 +886,18 @@ if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"\nSelected device for demo: {device}")
 
-    checkpoint_path = Path(
-        r"D:\RTThese\RTT-TPP\experiments\runs\very_big\checkpoints\best.ckpt"
-    )
-    print(f"Loading GNN score function from {checkpoint_path} on {device}...")
-    score_fn = load_gnn_score_fn(checkpoint_path, max_eta=30, device=device)
+    # The header promises a ground-truth run, and the oracle delivers one with
+    # no checkpoint at all: the backward rates are analytic for a determinantal
+    # model. Pass a checkpoint path as argv[1] to run the learned score instead
+    # and compare the two under an identical sampler.
+    t_min = 1.0e-2
+    ckpt_arg = sys.argv[1] if len(sys.argv) > 1 else None
+    if ckpt_arg:
+        print(f"Loading GNN score function from {ckpt_arg} on {device}...")
+        score_fn = load_gnn_score_fn(ckpt_arg, max_eta=30, device=device)
+    else:
+        print("Using the exact oracle score (pass a checkpoint path to use a model).")
+        score_fn = make_oracle_backward_score_fn(gd, N=N, t_min=t_min)
 
     poisson_start = sample_poisson_config(N, R=R, rng=rng)
     true_ginibre  = _sample_ginibre_eigenvalues(N, rng)
@@ -835,6 +921,7 @@ if __name__ == "__main__":
         n_birth_proposals=100,
         rng=rng,
         record_trajectory=True,
+        t_min=t_min,
         dt_max=0.2,
         majorant_scale=1.5,
         max_steps=2000,

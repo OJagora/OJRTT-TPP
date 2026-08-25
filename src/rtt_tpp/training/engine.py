@@ -10,15 +10,33 @@ from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 
 from rtt_tpp.data import collate_event_sequences
-from rtt_tpp.data.datasets import (
-    ChicagoCrimesDataset,
-    CRCNSSpikesDataset,
-    GDELTDataset,
-    GinibreDataset,
-    LOBSTERDataset,
-    MIMICIVDataset,
-    SCEDCEarthquakesDataset,
-)
+from rtt_tpp.data.datasets import GinibreDataset
+
+
+def _not_implemented(name: str):
+    """Placeholder for a dataset loader referenced here but absent from the repo.
+
+    ``build_dataset`` below branches on six loaders that were never added to
+    ``rtt_tpp.data.datasets``; importing them directly made *any* import of
+    ``rtt_tpp.training`` fail with an ImportError, which took the whole test
+    suite down with it. Binding them to a placeholder keeps the module
+    importable and turns the failure into a clear error at the point of use.
+    """
+
+    def _raise(*_args, **_kwargs):
+        raise NotImplementedError(
+            f"{name} is not implemented in this repository; only GinibreDataset is available."
+        )
+
+    return _raise
+
+
+ChicagoCrimesDataset = _not_implemented("ChicagoCrimesDataset")
+CRCNSSpikesDataset = _not_implemented("CRCNSSpikesDataset")
+GDELTDataset = _not_implemented("GDELTDataset")
+LOBSTERDataset = _not_implemented("LOBSTERDataset")
+MIMICIVDataset = _not_implemented("MIMICIVDataset")
+SCEDCEarthquakesDataset = _not_implemented("SCEDCEarthquakesDataset")
 
 from rtt_tpp.noising.custom import CustomPointProcessNoising
 from rtt_tpp.training.janossy_regression_module import JanossyRegressionModule

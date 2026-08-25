@@ -106,6 +106,11 @@ def compute_metrics(points: np.ndarray, disk_radius: float) -> dict:
         subgrid_size=20,
         min_points=5,
         disk_radius=disk_radius,
+        # A few Ginibre eigenvalues sit just outside D(0, sqrt(N)) (edge of the
+        # spectrum). Project those onto the boundary, as the dataset does --
+        # never rescale by the sample maximum, which would make the statistic
+        # depend on an extreme order statistic.
+        on_overflow="clip",
     )
     
     return {

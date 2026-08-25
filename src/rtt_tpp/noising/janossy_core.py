@@ -11,9 +11,14 @@ so its spectral eigenvalues are
 
 where {lambda_k} are the eigenvalues of the Ginibre kernel K restricted to
 D(0, R) (incomplete gamma weights). This file implements those Janossy
-quantities exactly, plus a single-sample Gibbs sampler from the subset
-distribution pi_{eta, t} used to estimate the conditional expectation
-f^*(t, x, eta) = E_{I ~ pi}[delta_t(x, I)].
+quantities exactly, plus samplers from the subset distribution pi_{eta, t}.
+
+NOTE. The conditional expectation f^*(t, x, eta) = E_{I ~ pi}[delta_t(x, I)]
+does **not** have to be estimated by sampling: it is a Schur complement of the
+Janossy kernel and is available in closed form. See ``rtt_tpp.noising.oracle``,
+which is the reference implementation and the ground truth for evaluating any
+learned score. The samplers below are retained as benchmarks and as the
+generic (non-determinantal) fallback.
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ from __future__ import annotations
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.special import factorial, gammainc
+from scipy.special import factorial, gammainc, gammaln
 
 
 class GinibreDisk:
@@ -48,19 +53,55 @@ class GinibreDisk:
         self.lambdas = np.asarray(lams, dtype=float)
         self.factorials = np.asarray([factorial(int(kk), exact=False) for kk in ks], dtype=float)
         self.norms = np.sqrt(np.pi * self.lambdas * self.factorials)
+        # log ||z^k e^{-|z|^2/2}|| = 0.5 (log pi + log lambda_k + log k!), used by
+        # the overflow-free feature evaluation below. For R^2 = 64 the mode count
+        # reaches K ~ 117 and k! ~ 1e192: inside float64 range, but with no
+        # headroom for larger windows, hence the log-space form.
+        with np.errstate(divide="ignore"):
+            self.log_norms = 0.5 * (
+                np.log(np.pi)
+                + np.log(np.maximum(self.lambdas, 1.0e-300))
+                + gammaln(self.ks + 1.0)
+            )
 
     # ------------------------------------------------------------------
     # Spectral building blocks
     # ------------------------------------------------------------------
 
     def feature_vector(self, z: complex) -> np.ndarray:
-        r2 = abs(z) ** 2
-        return (z ** self.ks) * np.exp(-r2 / 2.0) / self.norms
+        """phi_k(z) = z^k e^{-|z|^2/2} / sqrt(pi lambda_k k!)."""
+        return self.feature_matrix(np.array([z], dtype=np.complex128))[0]
 
     def feature_matrix(self, points: np.ndarray) -> np.ndarray:
-        if len(points) == 0:
+        """Vectorised, overflow-free evaluation of the feature map.
+
+        Computed in log-polar form,
+
+            log|phi_k(z)| = k log|z| - |z|^2 / 2 - log_norms[k],
+            arg  phi_k(z) = k arg(z),
+
+        so neither z^k (which reaches 1e105 at |z| = 8, k = 117) nor k! is ever
+        formed explicitly, and the whole configuration is evaluated in one shot
+        instead of a Python loop over points.
+        """
+        pts = np.asarray(points, dtype=np.complex128).ravel()
+        if pts.size == 0:
             return np.zeros((0, self.K), dtype=np.complex128)
-        return np.stack([self.feature_vector(z) for z in points], axis=0)
+
+        r = np.abs(pts)[:, np.newaxis]            # (m, 1)
+        theta = np.angle(pts)[:, np.newaxis]      # (m, 1)
+        ks = self.ks[np.newaxis, :]               # (1, K)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_mag = ks * np.log(r) - 0.5 * r ** 2 - self.log_norms[np.newaxis, :]
+
+        # z = 0 is a removable singularity: phi_0(0) = 1 / norms[0], phi_k(0) = 0.
+        zero = r == 0.0
+        if np.any(zero):
+            log_mag = np.where(zero & (ks > 0), -np.inf, log_mag)
+            log_mag = np.where(zero & (ks == 0), -self.log_norms[np.newaxis, :], log_mag)
+
+        return np.exp(log_mag) * np.exp(1j * ks * theta)
 
     # ------------------------------------------------------------------
     # Untimed Ginibre kernel K (used for stable GNN features)
@@ -88,7 +129,19 @@ class GinibreDisk:
 
         The denominator can be very small when lambda_k is close to 1 (bulk
         eigenvalues for R^2 large). We floor it at ``self.mu_clip`` to avoid
-        divisions by zero; this loses a vanishing fraction of mass.
+        divisions by zero.
+
+        This is not a numerical detail but the signature of a genuine
+        singularity. The dataset is the *finite* Ginibre ensemble -- the
+        eigenvalues of an N x N complex Gaussian matrix -- which is a rank-N
+        projection DPP: lambda_k = 1 to machine precision for k well below
+        R^2 = N, so mu_k(t) ~ (1 - e^{-t})^{-1} -> infinity as t -> 0, and the
+        law of X_0 is carried by the stratum {|omega| = N} where no Janossy
+        density exists in the non-degenerate sense. Backward simulation must
+        stop at some t_min > 0; see ``GinibreOracle.t_min``. Two principled
+        alternatives, if the divergence is unacceptable: use a beta-thinned
+        Ginibre kernel (Lavancier, Moller & Rubak 2015), whose eigenvalues stay
+        bounded away from 1, or condition the sampler on |omega| = N.
         """
         scaled = self.lambdas * float(np.exp(-float(t)))
         denom = np.maximum(1.0 - scaled, self.mu_clip)
@@ -179,6 +232,13 @@ def compute_janossy_ratio(
 # ---------------------------------------------------------------------------
 # Exact L-ensemble sampler for pi_{omega, t}
 # ---------------------------------------------------------------------------
+#
+# BENCHMARK / FALLBACK ONLY. The training target f^* = E_pi[delta_t(x, I)] is
+# available in closed form (``rtt_tpp.noising.oracle``); drawing I and using
+# delta_t(x, I) as a per-sample target is unbiased but carries an irreducible,
+# heavy-tailed variance floor (delta is a ratio of determinants). Keep these
+# samplers for benchmarking the variance of the Monte-Carlo target, and for
+# models where no closed form exists.
 #
 # Setup. From Appendix C of the paper,
 #     pi_{omega, t}(I) ∝ alpha_{omega, t}(I)

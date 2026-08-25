@@ -12,6 +12,20 @@ Usage examples
     python scripts/plot_glauber_heatmaps.py --t-min 0.0 --t-max 5.0 --n-t-values 8
   python scripts/plot_glauber_heatmaps.py --config-path outputs/config.npz --score-mode gnn \
       --checkpoint-path experiments/runs/.../checkpoints/best.ckpt
+
+The score source is chosen with ``--score-mode``:
+
+``oracle``
+    Exact f^* from :mod:`rtt_tpp.noising.oracle` -- the analytic Schur
+    complement of the Janossy kernel.  Ground truth, no checkpoint, no
+    training.  The finite Ginibre ensemble is a projection DPP, so the
+    Janossy kernel diverges as t -> 0; times below ``--oracle-t-min`` are
+    raised to it and the substitution is reported.
+``gnn``
+    A trained Janossy GNN checkpoint (``--checkpoint-path``).
+``zero``
+    f^* = 0, i.e. the bare Poisson term (1 - e^{-t}) sigma.  A baseline, not
+    the backward field.
 """
 
 import argparse
@@ -38,6 +52,7 @@ from rtt_tpp.samplers.glauber_backward import (  # noqa: E402
     load_gnn_score_fn,
     sample_poisson_config,
 )
+from rtt_tpp.noising.oracle import make_oracle_score_fn  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -102,9 +117,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--score-mode",
-        choices=("zero", "gnn"),
+        choices=("zero", "gnn", "oracle"),
         default="gnn",
-        help="Score source used by the backward rates.",
+        help="Score source used by the backward rates: exact oracle, trained GNN, or zero.",
     )
     parser.add_argument(
         "--checkpoint-path",
@@ -117,6 +132,15 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=7,
         help="Maximum configuration size expected by the GNN score adapter.",
+    )
+    parser.add_argument(
+        "--oracle-t-min",
+        type=float,
+        default=1.0e-3,
+        help=(
+            "Smallest diffusion time the exact oracle will accept (--score-mode=oracle). "
+            "Requested times below it are raised to it."
+        ),
     )
     parser.add_argument(
         "--device",
@@ -172,10 +196,21 @@ def load_configuration(args: argparse.Namespace, radius: float, rng: np.random.G
     return sample_poisson_config(args.n_events, radius, rng)
 
 
-def build_score_fn(args: argparse.Namespace):
+def build_score_fn(args: argparse.Namespace, gd: GinibreDisk, n_reference: int):
+    if args.score_mode == "oracle":
+        # OracleScoreFn satisfies the sampler's ScoreFn protocol and exposes
+        # batch_scores, so all_rates() takes the batched path unchanged.
+        return make_oracle_score_fn(gd, n_points=n_reference, t_min=float(args.oracle_t_min))
+
     if args.score_mode == "gnn":
         if args.checkpoint_path is None:
             raise ValueError("--checkpoint-path is required when --score-mode=gnn")
+        if not Path(args.checkpoint_path).is_file():
+            raise FileNotFoundError(
+                f"no checkpoint at {args.checkpoint_path}. Point --checkpoint-path at a "
+                "trained run, or use --score-mode=oracle for the exact Ginibre rates "
+                "(no checkpoint needed)."
+            )
         return load_gnn_score_fn(
             checkpoint_path=args.checkpoint_path,
             max_eta=args.max_eta,
@@ -354,13 +389,23 @@ def main() -> None:
     radius = float(args.radius) if args.radius is not None else math.sqrt(float(args.n_events))
     eta = load_configuration(args, radius, rng)
     gd = GinibreDisk(R=radius)
-    score_fn = build_score_fn(args)
     n_reference = len(eta) if (args.config_path is not None or args.config_json is not None) else int(args.n_events)
+    score_fn = build_score_fn(args, gd, n_reference)
 
     if args.times is not None:
         times = [float(value) for value in args.times]
     else:
         times = list(np.linspace(float(args.t_min), float(args.t_max), int(args.n_t_values), dtype=np.float32))
+
+    if args.score_mode == "oracle":
+        t_min = float(args.oracle_t_min)
+        raised = [float(t) for t in times if float(t) < t_min]
+        if raised:
+            print(
+                f"[oracle] {len(raised)} requested time(s) below t_min={t_min:g} raised to it: "
+                + ", ".join(f"{t:g}" for t in raised)
+            )
+        times = [max(float(t), t_min) for t in times]
     grid_x, grid_y, mask, grid_points = make_grid(radius, int(args.grid_size))
     death_bandwidth = float(args.death_bandwidth) if args.death_bandwidth is not None else 0.08 * radius
 
