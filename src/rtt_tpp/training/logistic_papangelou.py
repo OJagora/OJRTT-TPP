@@ -94,6 +94,7 @@ from rtt_tpp.evaluation.gnz import PapangelouField, forward_noise_config
 
 __all__ = [
     "LogisticPairs",
+    "resolve_device",
     "calibrate_level",
     "build_pairs",
     "pairs_to_tensors",
@@ -125,6 +126,26 @@ class LogisticPairs:
         self.queries += other.queries
         self.labels += other.labels
         self.times += other.times
+
+
+def resolve_device(device: str = "auto") -> torch.device:
+    """Turn a device string into a torch device, with ``"auto"`` picking the best.
+
+    A word of warning about GPUs here.  The per-step work is a two-layer MLP over a
+    few hundred pairs, while the *pair construction* is numpy on the CPU; the
+    accelerator therefore spends its time waiting for host-side work and for one
+    transfer per step, and on this workload "mps" or "cuda" is typically no faster
+    than "cpu", sometimes slower.  It pays off only once ``configs_per_step`` (or
+    the configuration size) is large enough that the matmuls dominate -- raise the
+    batch before reaching for the GPU, not after.
+    """
+    if device != "auto":
+        return torch.device(device)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
 
 def _uniform_disk(n: int, R: float, rng: np.random.Generator) -> np.ndarray:
@@ -278,7 +299,7 @@ def calibrate_level(
         raise AttributeError(
             "calibrate_level needs a scalar level parameter named log_beta_bias"
         )
-    dev = torch.device(device)
+    dev = resolve_device(device)
     model.to(dev).eval()
 
     batch = LogisticPairs()
@@ -296,9 +317,11 @@ def calibrate_level(
     with torch.no_grad():
         logit = model(t_b, ctx, mask, query) - math.log(float(rho))
 
-    a = torch.zeros((), dtype=torch.float64, device=dev)
-    logit = logit.to(torch.float64)
-    label = label.to(torch.float64)
+    # The Newton solve runs in float64 on the CPU whatever ``device`` is: it is a
+    # handful of scalar reductions, and Apple's MPS backend has no float64 at all.
+    a = torch.zeros((), dtype=torch.float64)
+    logit = logit.to("cpu", torch.float64)
+    label = label.to("cpu", torch.float64)
     for _ in range(int(n_newton)):
         p_hat = torch.sigmoid(logit + a)
         grad = (p_hat - label).sum()
@@ -368,7 +391,7 @@ def fit_logistic(
     """
     if rng is None:
         rng = np.random.default_rng()
-    dev = torch.device(device)
+    dev = resolve_device(device)
     model.to(dev).train()
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -418,11 +441,11 @@ def fit_logistic(
             with torch.no_grad():
                 for k, v in model.state_dict().items():
                     if not v.is_floating_point():
-                        avg[k] = v.detach().clone()
+                        avg[k] = v.detach().cpu().clone()
                     elif k not in avg:
-                        avg[k] = v.detach().clone().to(torch.float64)
+                        avg[k] = v.detach().to("cpu", torch.float64)
                     else:
-                        avg[k] += v.detach().to(torch.float64)
+                        avg[k] += v.detach().to("cpu", torch.float64)
             n_avg += 1
 
         history["step"].append(step)
@@ -464,7 +487,7 @@ class LearnedPapangelou(PapangelouField):
         max_log_c: float = 30.0,
     ) -> None:
         self.model = model
-        self.device = torch.device(device)
+        self.device = resolve_device(device)
         self.dtype = dtype
         self.max_log_c = float(max_log_c)
         self.model.to(self.device).eval()

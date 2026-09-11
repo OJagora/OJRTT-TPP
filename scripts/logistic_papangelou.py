@@ -171,9 +171,12 @@ def plot_potential(model, facts: dict, process: str, output: Path, t: float = 0.
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    r = torch.linspace(1.0e-3, model.rbf.r_max, 200)
+    # the model may live on mps/cuda by now, so build the inputs where it is
+    dev = next(model.parameters()).device
+    r = torch.linspace(1.0e-3, model.rbf.r_max, 200, device=dev)
     with torch.no_grad():
-        phi = model.pair_potential(torch.full((200,), float(t)), r).cpu().numpy()
+        phi = model.pair_potential(torch.full((200,), float(t), device=dev), r).cpu().numpy()
+    r = r.cpu()
 
     fig, ax = plt.subplots(figsize=(6.4, 4.2), constrained_layout=True)
     ax.plot(r.numpy(), phi, color="#c2410c", lw=2, label=r"fitted $\hat\varphi(r)$")
@@ -340,7 +343,14 @@ def cmd_fit(args: argparse.Namespace) -> None:
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"state_dict": model.state_dict(), "summary": summary}, args.output)
+        # store on the CPU so a checkpoint trained on mps/cuda loads anywhere
+        torch.save(
+            {
+                "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+                "summary": summary,
+            },
+            args.output,
+        )
         meta = args.output.with_suffix(".json")
         meta.write_text(json.dumps(summary, indent=2))
         print(f"  wrote {args.output} and {meta}")
@@ -384,7 +394,10 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--n-steps", type=int, default=1500)
     f.add_argument("--configs-per-step", type=int, default=16)
     f.add_argument("--lr", type=float, default=1.0e-2)
-    f.add_argument("--device", type=str, default="cpu")
+    f.add_argument("--device", type=str, default="cpu",
+                   help='torch device: "cpu", "mps", "cuda", or "auto". The batches here are '
+                        'small and the pair construction is numpy on the host, so a GPU is '
+                        'usually no faster unless --configs-per-step is raised a lot.')
     f.add_argument("--log-every", type=int, default=0)
     # diffusion / evaluation
     f.add_argument("--t-min", type=float, default=1.0e-2)
