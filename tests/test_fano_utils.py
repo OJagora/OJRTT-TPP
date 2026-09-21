@@ -62,6 +62,43 @@ def test_fano_factor_unit_disk_rejects_out_of_disk_points():
         _ = fano_factor_unit_disk(points)
 
 
+def test_fano_factor_unit_disk_clip_accepts_out_of_disk_points():
+    """on_overflow="clip" projects stragglers onto the boundary instead."""
+    rng = np.random.default_rng(555)
+    points = _sample_uniform_unit_disk(2000, rng)
+    points[0] = [1.05, 0.0]
+
+    fano = fano_factor_unit_disk(
+        points, grid_size=10, subgrid_size=10, on_overflow="clip"
+    )
+    assert np.isfinite(fano)
+
+
+def test_fano_factor_unit_disk_disk_radius_is_the_principled_route():
+    """Scaling by a known R is data-independent; rescaling by the max is not.
+
+    The same configuration on D(0, R) must give the same answer as its exact
+    image in the unit disk. ``on_overflow="rescale"`` cannot: it normalises by
+    the largest observed radius, so it moves every point by a random amount.
+    """
+    rng = np.random.default_rng(777)
+    unit = _sample_uniform_unit_disk(4000, rng)
+    radius = 3.0
+    scaled = unit * radius
+
+    ref = fano_factor_unit_disk(unit, grid_size=10, subgrid_size=10)
+    via_radius = fano_factor_unit_disk(
+        scaled, grid_size=10, subgrid_size=10, disk_radius=radius
+    )
+    assert via_radius == pytest.approx(ref, rel=1e-9)
+
+
+def test_fano_factor_unit_disk_rejects_unknown_overflow_mode():
+    points = np.array([[0.0, 0.0], [1.1, 0.0]], dtype=float)
+    with pytest.raises(ValueError, match="on_overflow"):
+        _ = fano_factor_unit_disk(points, on_overflow="shrug")
+
+
 def test_fano_factor_unit_disk_accepts_tiny_boundary_overflow():
     points = np.array(
         [

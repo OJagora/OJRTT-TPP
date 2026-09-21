@@ -1,0 +1,18 @@
+name: kernel_energy
+# Energy parametrisation: log b_theta = H_theta(t, eta) - H_theta(t, eta u {x})
+# with H_theta = -log det(k_theta + D). Cocycle and heredity hold by
+# construction; the birth and death branches are one function, not two heads.
+feature_net: isotropic       # isotropic | generic
+# Rotation-equivariant features phi_{k,l}(t,z) = a_{k,l}(t,|z|^2) e^{i k theta}.
+# The Ginibre Janossy kernel is exactly of this form, so this is the symmetry
+# to impose. angular_modes is the main capacity knob: an exact fit for N points
+# wants k up to roughly N + 6 sqrt(N).
+angular_modes: 48
+channels: 4
+hidden_dim: 128
+n_layers: 3
+n_rbf: 24
+time_frequencies: 8
+# The m x m algebra runs in double regardless of the network dtype: the rates
+# are determinant ratios and the extra precision is free at this size.
+solve_double: true

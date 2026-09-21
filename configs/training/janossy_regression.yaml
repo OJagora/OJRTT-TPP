@@ -8,13 +8,31 @@ precision: 32
 accelerator: auto
 devices: 1
 pipeline: janossy_regression
-# Radius of the Ginibre disk used in Janossy formulas.
-disk_radius: 1.0
-# Keeps alpha-determinant exact computation tractable (factorial complexity).
-max_config_size: 7
+# Radius of the Ginibre disk. The data are the eigenvalues of an N x N complex
+# Gaussian matrix, which by the circular law fill D(0, sqrt(N)); data, kernel,
+# training and the backward sampler must all agree on this radius. Leave null
+# to derive sqrt(train_events) automatically (see ExperimentConfig).
+disk_radius: null
+# Context size for the GNN graph. This is no longer a tractability limit: the
+# regression target is now computed in closed form at O(|context|^3), not by
+# enumerating sub-configurations. It only caps the graph the network sees, so
+# raise it until the truncation stops biasing the target.
+max_config_size: 30
+# Regression target for f^*(t, x, eta):
+#   exact - closed-form Schur complement of the Janossy kernel (zero variance)
+#   mc    - one draw of delta_t(x, I), I ~ pi_{eta,t} (the general-purpose
+#           estimator; keep it to benchmark what a non-determinantal model pays)
+target_mode: exact
+# auto -> log_mse for exact targets, bregman_kl for Monte-Carlo targets.
+# Never use log_mse with mc targets: its minimiser is exp(E[log delta]),
+# not E[delta].
+loss_type: auto
 scheduler:
   name: cosine
   warmup_steps: 100
 sampler:
   steps: 50
   predictor: euler
+  # The finite Ginibre ensemble is a projection DPP: the Janossy kernel
+  # diverges like (1-e^{-t})^{-1} as t -> 0. Stop the backward process here.
+  t_min: 1.0e-2

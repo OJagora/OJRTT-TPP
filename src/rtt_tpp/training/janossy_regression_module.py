@@ -13,23 +13,46 @@ from rtt_tpp.janossy_graph import NODE_FEAT_DIM, TIME_EMB_DIM, build_adjacency, 
 from rtt_tpp.models.janossy_gnn_predictor import JanossyGNNPredictor
 from rtt_tpp.noising.custom import CustomPointProcessNoising
 from rtt_tpp.noising.janossy_core import GinibreDisk, sample_one_delta
+from rtt_tpp.noising.oracle import GinibreOracle
 from rtt_tpp.types import EventBatch
 
 
 class JanossyRegressionModule(L.LightningModule):
     """Train a query-node GNN to regress f^*(t, x, eta) = E[delta_t(x, I) | X_t=eta].
 
-    The training target is optimized in log-space with the per-sample paper
-    objective (eq. 10) represented as:
+    TARGET.  f^* is available **in closed form** for this (determinantal)
+    model -- it is a Schur complement of the Janossy kernel,
 
-        L(theta) = E_{t, X_0, X_t, x, I}[ ( log f_theta(t, x, X_t) - log delta_t(x, I) )^2 ]
+        f^*(t, x, eta) = Jan_t(x,x) - v_x^* (Jan_{t,eta} + D_{t,eta})^{-1} v_x,
 
-    where I is drawn exactly from pi_{X_t, t} via the L-ensemble algorithm
-    (Hough et al. 2006; Kulesza-Taskar 2012, Alg. 1) -- pi has the form
-    pi(I) ∝ det(L_I) with L_ij = J_t(omega_i, omega_j) / sqrt(c_i c_j),
-    c_w = (1 - e^{-t}) sigma(w), so it is exactly an L-ensemble. By the L^2
-    projection theorem the minimizer is f^*; in practice we regress log f^*
-    against noisy log-delta samples for numerical stability.
+    see :mod:`rtt_tpp.noising.oracle`.  ``target_mode="exact"`` (the default)
+    regresses against that, which removes the Monte-Carlo variance floor
+    entirely; the network then only has to fit a deterministic function.
+    ``target_mode="mc"`` keeps the original per-sample target delta_t(x, I),
+    I ~ pi_{eta,t}, which is what a general (non-determinantal) model would
+    have to use.  Keep it to benchmark the estimator you would actually deploy.
+
+    LOSS.  The original objective was
+
+        L(theta) = E[ ( log f_theta(t, x, X_t) - log delta_t(x, I) )^2 ],
+
+    which is *not* consistent for f^* when the target is a Monte-Carlo draw:
+    the minimiser of an L^2 loss in log-space is E[log delta], not
+    log E[delta], and the gap is the Jensen bias of a heavy-tailed ratio of
+    determinants.  Two ways out, both implemented:
+
+      * ``target_mode="exact"``: the target is already the conditional mean,
+        so log-space MSE is legitimate (and better conditioned than raw MSE,
+        since f^* spans orders of magnitude over t).
+      * ``loss_type="bregman_kl"``: the generalised-KL Bregman divergence
+        d(delta, f) = delta log(delta/f) - delta + f.  *Every* Bregman
+        divergence has the conditional expectation as its unique minimiser
+        (Banerjee, Guo & Wang 2005), so this stays consistent for f^* with a
+        noisy target while still penalising relative rather than absolute
+        error.  It is the right loss whenever ``target_mode="mc"``.
+
+    ``loss_type="auto"`` picks log_mse for exact targets and bregman_kl for
+    Monte-Carlo targets.
 
     Forward noising follows the Glauber superposition formula
         X_t =d= e^{-t} o X_0 + (1 - e^{-t}) o N_sigma,
@@ -88,6 +111,10 @@ class JanossyRegressionModule(L.LightningModule):
         death_fraction: float = 0.5,
         sampling_method: str = "l_ensemble",
         target_n_points: int | None = None,
+        target_mode: str = "exact",
+        loss_type: str = "auto",
+        oracle_t_min: float = 1.0e-6,
+        log_clamp: float = 20.0,
     ) -> None:
         super().__init__()
         self.model = model
@@ -99,6 +126,17 @@ class JanossyRegressionModule(L.LightningModule):
         self.ratio_eps = float(ratio_eps)
         self.death_fraction = float(death_fraction)
         self.sampling_method = str(sampling_method)
+
+        if target_mode not in ("exact", "mc"):
+            raise ValueError(f"target_mode must be 'exact' or 'mc', got {target_mode!r}")
+        if loss_type not in ("auto", "log_mse", "bregman_kl"):
+            raise ValueError(f"unknown loss_type {loss_type!r}")
+        self.target_mode = str(target_mode)
+        self.loss_type = "log_mse" if loss_type == "auto" and target_mode == "exact" else (
+            "bregman_kl" if loss_type == "auto" else str(loss_type)
+        )
+        self.oracle_t_min = float(oracle_t_min)
+        self.log_clamp = float(log_clamp)
 
         self.time_emb_dim = TIME_EMB_DIM
 
@@ -113,6 +151,13 @@ class JanossyRegressionModule(L.LightningModule):
         self.target_n_points = int(target_n_points)
         self.sigma_uniform = float(self.target_n_points) / (np.pi * self.disk_radius ** 2)
         self.disk_area = float(np.pi * self.disk_radius ** 2)
+
+        # Exact f^*. Used as the training target when target_mode == "exact",
+        # and as a validation diagnostic in every mode: val/oracle_rel is the
+        # error against ground truth, not against a noisy sample.
+        self.oracle = GinibreOracle(
+            self.gd, sigma=self.sigma_uniform, t_min=self.oracle_t_min
+        )
 
     # ------------------------------------------------------------------
     # Helpers
@@ -212,23 +257,101 @@ class JanossyRegressionModule(L.LightningModule):
     # Graph batch + per-sample target
     # ------------------------------------------------------------------
 
+    def _graph_batch_from_pairs(
+        self,
+        pairs: list[dict[str, Any]],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> dict[str, torch.Tensor]:
+        """Turn training pairs into the batched graph the GNN consumes."""
+        node_list, edge_list, adj_list, qidx_list = [], [], [], []
+        for pair in pairs:
+            graph = self._build_single_graph(
+                context=pair["context"],
+                x_complex=pair["x"],
+                t_val=pair["t"],
+                is_death=pair["is_death"],
+                device=device,
+                dtype=dtype,
+            )
+            node_list.append(graph["node_feats"])
+            edge_list.append(graph["edge_feats"])
+            adj_list.append(graph["adj"])
+            qidx_list.append(graph["query_idx"])
+
+        return {
+            "node_feats": torch.stack(node_list, dim=0),
+            "edge_feats": torch.stack(edge_list, dim=0),
+            "adj":        torch.stack(adj_list,  dim=0),
+            "query_idx":  torch.stack(qidx_list, dim=0),
+        }
+
+    def pair_targets(
+        self, pairs: list[dict[str, Any]], device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(training target, exact f^*) on the natural scale, both (B,)."""
+        target = torch.tensor(
+            [p["target"] for p in pairs], device=device, dtype=torch.float32
+        )
+        target_oracle = torch.tensor(
+            [p["f_exact"] for p in pairs], device=device, dtype=torch.float32
+        )
+        return target, target_oracle
+
+    def predict_from_pairs(
+        self,
+        pairs: list[dict[str, Any]],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """log f_theta for each pair. The one method a parametrisation overrides.
+
+        Everything upstream (forward noising, query sampling, targets) and
+        everything downstream (loss, metrics) is shared, so swapping the
+        parametrisation changes exactly this.
+        """
+        return self.model(self._graph_batch_from_pairs(pairs, device, dtype))
+
     def _build_graph_batch(
         self,
         clean_spatial_coords: torch.Tensor,  # (B, L, 2)
         clean_mask: torch.Tensor,            # (B, L) bool
         t: torch.Tensor,                     # (B,)
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        """Forward-noise each clean config, draw one (x, I) pair, build graph
-        and per-sample target log(delta_t(x, I)).
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+        """Sample pairs and return (graph batch, target, exact f^*).
+
+        Retained for callers that want the GNN input explicitly; the training
+        step goes through ``sample_training_pairs`` + ``predict_from_pairs``
+        instead, which is parametrisation-agnostic.
+        """
+        device = clean_spatial_coords.device
+        dtype = clean_spatial_coords.dtype
+        pairs = self.sample_training_pairs(clean_spatial_coords, clean_mask, t)
+        target, target_oracle = self.pair_targets(pairs, device)
+        return self._graph_batch_from_pairs(pairs, device, dtype), target, target_oracle
+
+    def sample_training_pairs(
+        self,
+        clean_spatial_coords: torch.Tensor,  # (B, L, 2)
+        clean_mask: torch.Tensor,            # (B, L) bool
+        t: torch.Tensor,                     # (B,)
+    ) -> list[dict[str, Any]]:
+        """Forward-noise, pick a query point, and compute the target.
+
+        Representation-free on purpose: this is the statistical core of the
+        training step -- the forward superposition, the birth/death query
+        split, the context truncation and the target -- and it is shared by
+        every parametrisation. The GNN turns each pair into a graph; the
+        energy model (:mod:`rtt_tpp.training.kernel_energy_module`) turns the
+        same pairs into padded point sets. Anything that differs between the
+        two below this line would be a confound in their comparison.
+
+        Each entry has keys ``context`` (complex ndarray), ``x`` (complex),
+        ``is_death``, ``t``, ``target`` and ``f_exact``.
         """
         B = clean_spatial_coords.shape[0]
-        device = clean_spatial_coords.device
-        dtype  = clean_spatial_coords.dtype
-
         rng = np.random.default_rng()
-
-        node_list, edge_list, adj_list, qidx_list = [], [], [], []
-        target_log = torch.empty(B, device=device, dtype=torch.float32)
+        pairs: list[dict[str, Any]] = []
 
         for i in range(B):
             t_val     = float(t[i].item())
@@ -264,81 +387,115 @@ class JanossyRegressionModule(L.LightningModule):
             # 3.1) Select nearest neighbors of x as context.
             context = self._select_context_nearest(pool, x_complex)
 
-            # 4) Per-sample paper target: I ~ pi_{context, t} (exact, via the
-            #    L-ensemble representation), target = delta_t(x, I). The L^2
-            #    projection theorem makes this an unbiased target for f^*
-            #    without requiring the 2^|context| sum that would define it.
-            delta_sample, _ = sample_one_delta(
-                gd=self.gd,
-                omega=context,
-                x=x_complex,
-                t=t_val,
-                sigma_uniform=self.sigma_uniform,
-                method=self.sampling_method,
-                rng=rng,
+            # 4) Regression target f^*(t, x, context) = E_{I ~ pi}[delta_t(x, I)].
+            #    Closed form: a Schur complement of the Janossy kernel. Costs one
+            #    O(|context|^3) SVD, i.e. microseconds at these sizes, and has
+            #    zero variance -- unlike the single-draw Monte-Carlo target,
+            #    whose noise floor is heavy-tailed (delta is a ratio of
+            #    determinants) and never averages out at one draw per pair.
+            f_exact = float(
+                self.oracle.f_star(context, t_val, np.array([x_complex]))[0]
             )
-            target_log[i] = float(np.log(max(delta_sample, self.ratio_eps)))
+            if self.target_mode == "exact":
+                target_val = max(f_exact, self.ratio_eps)
+            else:
+                delta_sample, _ = sample_one_delta(
+                    gd=self.gd,
+                    omega=context,
+                    x=x_complex,
+                    t=t_val,
+                    sigma_uniform=self.sigma_uniform,
+                    method=self.sampling_method,
+                    rng=rng,
+                )
+                target_val = max(float(delta_sample), self.ratio_eps)
 
-            # 5) Build graph features for the GNN.
-            graph = self._build_single_graph(
-                context=context,
-                x_complex=x_complex,
-                t_val=t_val,
-                is_death=is_death,
-                device=device,
-                dtype=dtype,
+            pairs.append(
+                {
+                    "context": context,
+                    "x": x_complex,
+                    "is_death": is_death,
+                    "t": t_val,
+                    "target": target_val,
+                    "f_exact": max(f_exact, self.ratio_eps),
+                }
             )
-            node_list.append(graph["node_feats"])
-            edge_list.append(graph["edge_feats"])
-            adj_list.append(graph["adj"])
-            qidx_list.append(graph["query_idx"])
 
-        graph_batch = {
-            "node_feats": torch.stack(node_list,  dim=0),
-            "edge_feats": torch.stack(edge_list,  dim=0),
-            "adj":        torch.stack(adj_list,   dim=0),
-            "query_idx":  torch.stack(qidx_list,  dim=0),
-        }
-
-        # Bound extreme targets to keep optimization stable while preserving
-        # enough dynamic range for non-constant regression.
-        #target_log = target_log.clamp(max=0.5)
-        return graph_batch, target_log
+        return pairs
 
     # ------------------------------------------------------------------
     # Lightning interface
     # ------------------------------------------------------------------
 
-    def _step(self, batch: EventBatch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _loss(self, predicted_log: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Loss on log f_theta against a linear-scale target.
+
+        log_mse
+            (log f_theta - log target)^2. Consistent for f^* only when the
+            target is itself the conditional mean (target_mode="exact"):
+            with a noisy target its minimiser is exp(E[log delta]).
+        bregman_kl
+            d(delta, f) = delta log(delta/f) - delta + f, the generalised-KL
+            Bregman divergence. Minimised at f = E[delta] for *any* target
+            distribution (Banerjee, Guo & Wang 2005), so it stays consistent
+            under Monte-Carlo targets, while weighting relative error -- which
+            matters because f^* spans orders of magnitude between t ~ 0 and
+            t ~ T and a raw L^2 loss puts all its gradient on large t.
+        """
+        target = target.clamp_min(1.0e-30)
+        if self.loss_type == "log_mse":
+            return F.mse_loss(predicted_log, torch.log(target))
+        pred = torch.exp(predicted_log.clamp(max=self.log_clamp))
+        return (pred - target * predicted_log + target * torch.log(target) - target).mean()
+
+    def _step(
+        self, batch: EventBatch
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         t = self.noising_process.sample_time(batch.timestamps.shape[0], self.device).to(torch.float32)
         t = torch.clamp(t, min=1e-4)
 
-        graph_batch, target_log = self._build_graph_batch(
+        pairs = self.sample_training_pairs(
             clean_spatial_coords=batch.spatial_coords,
             clean_mask=batch.mask,
             t=t,
         )
-        predicted_log = self.model(graph_batch)
-        loss = F.mse_loss(predicted_log, target_log)
-        return loss, predicted_log, target_log
+        target, target_oracle = self.pair_targets(pairs, batch.spatial_coords.device)
+        predicted_log = self.predict_from_pairs(
+            pairs, batch.spatial_coords.device, batch.spatial_coords.dtype
+        )
+        loss = self._loss(predicted_log, target)
+        return loss, predicted_log, target, target_oracle
 
     def training_step(self, batch: EventBatch, batch_idx: int) -> torch.Tensor:
         del batch_idx
-        loss, _, _ = self._step(batch)
+        loss, _, _, _ = self._step(batch)
         self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True)
         return loss
 
     def validation_step(self, batch: EventBatch, batch_idx: int) -> None:
         del batch_idx
-        loss, predicted_log, target_log = self._step(batch)
+        loss, predicted_log, target, target_oracle = self._step(batch)
+
+        predicted = torch.exp(predicted_log.clamp(max=self.log_clamp))
+        target_log = torch.log(target.clamp_min(1.0e-30))
+        oracle_log = torch.log(target_oracle.clamp_min(1.0e-30))
+
         mae = F.l1_loss(predicted_log, target_log)
-        predicted = torch.exp(predicted_log)
-        target = torch.exp(target_log)
-        denom = target.clamp_min(1.0e-8)
-        rel = ((predicted - target).abs() / denom).mean()
-        self.log("val/loss",   loss, prog_bar=True, on_epoch=True)
-        self.log("val/mae",    mae,  on_epoch=True)
-        self.log("val/rel",    rel,  on_epoch=True)
+        rel = ((predicted - target).abs() / target.clamp_min(1.0e-8)).mean()
+
+        # The diagnostic that matters: error against the *exact* f^*, not
+        # against a noisy draw. In mc mode val/rel is floored by the target
+        # variance while val/oracle_rel is not.
+        oracle_rel = (
+            (predicted - target_oracle).abs() / target_oracle.clamp_min(1.0e-8)
+        ).mean()
+        oracle_log_mse = F.mse_loss(predicted_log, oracle_log)
+
+        self.log("val/loss",       loss,           prog_bar=True, on_epoch=True)
+        self.log("val/mae",        mae,            on_epoch=True)
+        self.log("val/rel",        rel,            on_epoch=True)
+        self.log("val/oracle_rel", oracle_rel,     prog_bar=True, on_epoch=True)
+        self.log("val/oracle_mse", oracle_log_mse, on_epoch=True)
 
     def configure_optimizers(self):
         optimizer = AdamW(
@@ -354,7 +511,9 @@ class JanossyRegressionModule(L.LightningModule):
             factor=self.scheduler_config.get("plateau_factor", 0.5),
             patience=self.scheduler_config.get("plateau_patience", 10),
             min_lr=self.scheduler_config.get("plateau_min_lr", 1.0e-6),
-            verbose=True,
+            # `verbose` was deprecated in torch 2.2 and removed later; passing
+            # it raises a TypeError on current versions. Lightning already logs
+            # the learning rate via LearningRateMonitor.
         )
         
         return {

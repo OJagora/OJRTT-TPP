@@ -30,7 +30,13 @@ from rtt_tpp.data.base import collate_event_sequences
 from rtt_tpp.data.datasets.ginibre import GinibreDataset
 from rtt_tpp.models.janossy_gnn_predictor import JanossyGNNPredictor
 from rtt_tpp.noising.custom import CustomPointProcessNoising
+from rtt_tpp.models.kernel_energy import (
+    GenericFeatureNet,
+    IsotropicFeatureNet,
+    KernelEnergyScore,
+)
 from rtt_tpp.training.janossy_regression_module import JanossyRegressionModule
+from rtt_tpp.training.kernel_energy_module import KernelEnergyRegressionModule
 from rtt_tpp.types import EventBatch
 
 
@@ -68,6 +74,22 @@ class ExperimentConfig:
     birth_coord_max: tuple[float, float] | None = None
     birth_disk_radius: float | None = None
     death_fraction: float = 0.5
+    # "exact": regress the closed-form f^* (zero-variance target).
+    # "mc":    regress one draw delta_t(x, I) -- the general-purpose
+    #          estimator, kept so the two can be compared head to head.
+    target_mode: str = "exact"
+    loss_type: str = "auto"
+    # "gnn":    a free-form head emitting log f^* directly.
+    # "energy": log b_theta = H_theta(t, eta) - H_theta(t, eta u {x}) with
+    #           H_theta = -log det(k_theta + D). Cocycle, heredity and
+    #           birth/death coherence hold by construction, and the class
+    #           contains the exact Ginibre solution.
+    parametrisation: str = "gnn"
+    feature_net: str = "isotropic"
+    angular_modes: int = 48
+    kernel_channels: int = 4
+    kernel_n_rbf: int = 24
+    kernel_time_frequencies: int = 8
     num_workers: int = 0
     accelerator: str = "auto"
     devices: int = 1
@@ -137,6 +159,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--birth-time-scale", type=float, default=defaults.birth_time_scale)
     parser.add_argument("--birth-disk-radius", type=float, default=defaults.birth_disk_radius)
     parser.add_argument("--death-fraction", type=float, default=defaults.death_fraction)
+    parser.add_argument("--target-mode", type=str, choices=["exact", "mc"], default=defaults.target_mode,
+                        help="exact: closed-form f^*; mc: single-draw delta_t(x, I).")
+    parser.add_argument("--loss-type", type=str, choices=["auto", "log_mse", "bregman_kl"],
+                        default=defaults.loss_type)
+    parser.add_argument("--parametrisation", type=str, choices=["gnn", "energy"],
+                        default=defaults.parametrisation,
+                        help="gnn: free-form head; energy: learned kernel + log-determinant.")
+    parser.add_argument("--feature-net", type=str, choices=["isotropic", "generic"],
+                        default=defaults.feature_net)
+    parser.add_argument("--angular-modes", type=int, default=defaults.angular_modes)
+    parser.add_argument("--kernel-channels", type=int, default=defaults.kernel_channels)
+    parser.add_argument("--kernel-n-rbf", type=int, default=defaults.kernel_n_rbf)
+    parser.add_argument("--kernel-time-frequencies", type=int,
+                        default=defaults.kernel_time_frequencies)
 
     parser.add_argument("--num-workers", type=int, default=defaults.num_workers)
     parser.add_argument("--accelerator", type=str, default=defaults.accelerator)
@@ -179,6 +215,14 @@ def config_from_args(args: argparse.Namespace) -> ExperimentConfig:
         birth_time_scale=args.birth_time_scale,
         birth_disk_radius=args.birth_disk_radius,
         death_fraction=args.death_fraction,
+        target_mode=args.target_mode,
+        loss_type=args.loss_type,
+        parametrisation=args.parametrisation,
+        feature_net=args.feature_net,
+        angular_modes=args.angular_modes,
+        kernel_channels=args.kernel_channels,
+        kernel_n_rbf=args.kernel_n_rbf,
+        kernel_time_frequencies=args.kernel_time_frequencies,
         num_workers=args.num_workers,
         accelerator=args.accelerator,
         devices=args.devices,
@@ -274,14 +318,40 @@ def build_module(config: ExperimentConfig) -> JanossyRegressionModule:
         t_sampling_power=config.t_sampling_power,
     )
 
-    model = JanossyGNNPredictor(
-        node_in_dim=22,
-        edge_in_dim=3,
-        hidden_dim=config.hidden_dim,
-        num_layers=config.num_layers,
-    )
+    radius = config.resolved_disk_radius()
+    sigma = float(config.train_events) / (math.pi * radius ** 2)
 
-    module = JanossyRegressionModule(
+    if config.parametrisation == "energy":
+        if config.feature_net == "isotropic":
+            feature_net = IsotropicFeatureNet(
+                disk_radius=radius,
+                angular_modes=config.angular_modes,
+                channels=config.kernel_channels,
+                hidden_dim=config.hidden_dim,
+                n_layers=config.num_layers,
+                n_rbf=config.kernel_n_rbf,
+                time_frequencies=config.kernel_time_frequencies,
+            )
+        else:
+            feature_net = GenericFeatureNet(
+                disk_radius=radius,
+                n_features=config.angular_modes * config.kernel_channels,
+                hidden_dim=config.hidden_dim,
+                n_layers=config.num_layers,
+                time_frequencies=config.kernel_time_frequencies,
+            )
+        model = KernelEnergyScore(feature_net, sigma=sigma, disk_radius=radius)
+        module_cls = KernelEnergyRegressionModule
+    else:
+        model = JanossyGNNPredictor(
+            node_in_dim=22,
+            edge_in_dim=3,
+            hidden_dim=config.hidden_dim,
+            num_layers=config.num_layers,
+        )
+        module_cls = JanossyRegressionModule
+
+    module = module_cls(
         model=model,
         noising_process=noising,
         optimizer_config={"lr": config.lr, "weight_decay": config.weight_decay},
@@ -296,6 +366,8 @@ def build_module(config: ExperimentConfig) -> JanossyRegressionModule:
         ratio_eps=config.ratio_eps,
         death_fraction=config.death_fraction,
         target_n_points=config.train_events,
+        target_mode=config.target_mode,
+        loss_type=config.loss_type,
     )
     return module
 
@@ -332,17 +404,21 @@ def aggregate_metrics(pred: np.ndarray, tgt: np.ndarray) -> AggregateMetrics:
 def evaluate_over_loader(module: JanossyRegressionModule, loader: DataLoader) -> dict[str, Any]:
     all_pred: list[np.ndarray] = []
     all_tgt: list[np.ndarray] = []
+    all_orc: list[np.ndarray] = []
     batch_rows: list[dict[str, float]] = []
 
     module.eval()
     with torch.no_grad():
         for batch_idx, batch in enumerate(loader):
             batch = batch.to(module.device)
-            loss, pred_log, target_log = module._step(batch)
+            loss, pred_log, target, target_oracle = module._step(batch)
             pred = pred_log.detach().cpu().numpy()
-            tgt = target_log.detach().cpu().numpy()
+            tgt = np.log(np.clip(target.detach().cpu().numpy(), 1.0e-30, None))
+            # Ground truth: the exact f^*, not the (possibly noisy) training target.
+            orc = np.log(np.clip(target_oracle.detach().cpu().numpy(), 1.0e-30, None))
 
             batch_metrics = aggregate_metrics(pred, tgt)
+            oracle_metrics = aggregate_metrics(pred, orc)
             batch_rows.append(
                 {
                     "batch_idx": float(batch_idx),
@@ -352,11 +428,15 @@ def evaluate_over_loader(module: JanossyRegressionModule, loader: DataLoader) ->
                     "mae": batch_metrics.mae,
                     "corr": batch_metrics.corr,
                     "r2": batch_metrics.r2,
+                    "oracle_mse": oracle_metrics.mse,
+                    "oracle_mae": oracle_metrics.mae,
+                    "oracle_r2": oracle_metrics.r2,
                     "n_samples": float(pred.size),
                 }
             )
             all_pred.append(pred)
             all_tgt.append(tgt)
+            all_orc.append(orc)
 
     pred_all = np.concatenate(all_pred) if all_pred else np.array([], dtype=np.float32)
     tgt_all = np.concatenate(all_tgt) if all_tgt else np.array([], dtype=np.float32)
@@ -368,10 +448,20 @@ def evaluate_over_loader(module: JanossyRegressionModule, loader: DataLoader) ->
         r2=float("nan"),
     )
 
+    orc_all = np.concatenate(all_orc) if all_orc else np.array([], dtype=np.float32)
+    oracle_global = (
+        aggregate_metrics(pred_all, orc_all)
+        if pred_all.size > 0
+        else AggregateMetrics(mse=float("nan"), rmse=float("nan"), mae=float("nan"),
+                              corr=float("nan"), r2=float("nan"))
+    )
+
     return {
         "pred": pred_all,
         "tgt": tgt_all,
+        "tgt_oracle": orc_all,
         "global": asdict(global_metrics),
+        "oracle_global": asdict(oracle_global),
         "per_batch": batch_rows,
     }
 
@@ -406,15 +496,21 @@ def evaluate_fixed_batch_across_t(
                 device=module.device,
             )
 
-            graph_batch, target_log = module._build_graph_batch(
+            pairs = module.sample_training_pairs(
                 clean_spatial_coords=fixed_batch_tensors["spatial_coords"],
                 clean_mask=fixed_batch_tensors["mask"],
                 t=t,
             )
-            predicted_log = module.model(graph_batch)
+            _target, target_oracle = module.pair_targets(pairs, module.device)
+            predicted_log = module.predict_from_pairs(
+                pairs, module.device, fixed_batch_tensors["spatial_coords"].dtype
+            )
 
             pred_np = predicted_log.detach().cpu().numpy()
-            tgt_np = target_log.detach().cpu().numpy()
+            # Sweeping t against the *exact* f^* isolates score error from
+            # target noise: any structure left in (pred - tgt) as a function of
+            # t is a genuine failure of the network, not Monte-Carlo scatter.
+            tgt_np = np.log(np.clip(target_oracle.detach().cpu().numpy(), 1.0e-30, None))
 
             metrics = aggregate_metrics(pred_np, tgt_np)
             rows.append(

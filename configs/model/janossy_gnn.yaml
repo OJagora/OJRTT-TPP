@@ -1,5 +1,8 @@
 name: janossy_gnn
-node_in_dim: 6
+# Node features are [Re z, Im z, |z|^2, K(z,z), is_query, time_emb(16), is_death]
+# = 22 dims (rtt_tpp.janossy_graph.NODE_FEAT_DIM). The old value of 6 predates
+# the time embedding and did not match what the training script builds.
+node_in_dim: 22
 edge_in_dim: 3
 hidden_dim: 128
 num_layers: 4

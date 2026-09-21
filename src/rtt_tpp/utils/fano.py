@@ -87,6 +87,7 @@ def fano_factor_unit_disk(
     subgrid_size: int = 20,
     tol: float = 1e-6,
     disk_radius: float | None = None,
+    on_overflow: str = "raise",
 ) -> float:
     """
     Estimate area-corrected spatial Fano factor inside the unit disk.
@@ -96,6 +97,31 @@ def fano_factor_unit_disk(
     - `subgrid_size` angular sectors.
 
     This avoids biased dispersion estimates from partial boundary cells.
+
+    Points outside the unit disk
+    ----------------------------
+    Pass ``disk_radius`` to map a process living on D(0, R) into the unit disk;
+    that is a fixed, data-independent rescaling and is always the right way in.
+
+    What remains outside after that is controlled by ``on_overflow``:
+
+    ``"raise"`` (default)
+        Refuse. Out-of-disk points beyond ``tol`` mean the caller and the
+        estimator disagree about the window, and every alternative silently
+        changes the statistic.
+    ``"clip"``
+        Project the offending points radially onto the boundary. Local: it
+        moves only the stragglers, which is what the Ginibre dataset itself
+        does to the few eigenvalues that escape D(0, sqrt(N)).
+    ``"rescale"``
+        Divide *all* coordinates by the largest observed radius. This was the
+        previous silent default and it is **biased**: the normalisation is an
+        extreme order statistic, so the quadrat partition -- and hence the Fano
+        factor -- depends on the sample maximum, and the outermost point always
+        lands exactly on the boundary. Kept only for reproducing old numbers.
+
+    Overflows within ``tol`` (numerical, e.g. r^2 = 1 + 1e-9) are always
+    projected back regardless of ``on_overflow``.
     """
     pts = _validate_points(points)
     if pts.shape[1] != 2:
@@ -114,12 +140,24 @@ def fano_factor_unit_disk(
 
     radii_sq = pts_safe[:, 0] ** 2 + pts_safe[:, 1] ** 2
     max_r2 = float(np.max(radii_sq))
-    # If points lie on a larger disk (max_r2 > 1 + tol) treat that as a
-    # scale mismatch and map points into the unit disk by uniform scaling.
     if max_r2 > 1.0 + tol:
-        scale_down = np.sqrt(max_r2)
-        pts_safe = pts_safe / scale_down
-        radii_sq = pts_safe[:, 0] ** 2 + pts_safe[:, 1] ** 2
+        if on_overflow == "raise":
+            raise ValueError(
+                f"points lie outside the unit disk (max radius {np.sqrt(max_r2):.6g}); "
+                "pass disk_radius=R to map a process on D(0, R) into the unit disk, "
+                "or on_overflow='clip' to project the stragglers onto the boundary"
+            )
+        if on_overflow == "rescale":
+            # Biased: normalises by an extreme order statistic. See the docstring.
+            scale_down = np.sqrt(max_r2)
+            pts_safe = pts_safe / scale_down
+            radii_sq = pts_safe[:, 0] ** 2 + pts_safe[:, 1] ** 2
+        elif on_overflow != "clip":
+            raise ValueError(
+                f"on_overflow must be 'raise', 'clip' or 'rescale', got {on_overflow!r}"
+            )
+        # "clip" needs no action here: the projection below already pulls every
+        # point with radius > 1 back onto the boundary.
 
     # Minor numeric overflows are projected back inside the unit circle.
     overflow = radii_sq > 1.0
@@ -157,6 +195,7 @@ def fano_factor_unit_disk_checked(
     min_points: int = 2,
     tol: float = 1e-6,
     disk_radius: float | None = None,
+    on_overflow: str = "raise",
 ) -> float:
     """
     Convenience wrapper for robust unit-disk Fano evaluation.
@@ -179,4 +218,5 @@ def fano_factor_unit_disk_checked(
         subgrid_size=subgrid_size,
         tol=tol,
         disk_radius=disk_radius,
+        on_overflow=on_overflow,
     )

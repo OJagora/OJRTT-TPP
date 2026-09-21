@@ -52,10 +52,19 @@ def test_ginibre_dataset_timestamps_in_observation_window() -> None:
         assert seq.timestamps.max() < window
 
 
-def test_ginibre_dataset_spatial_coords_in_unit_disk(default_dataset: GinibreDataset) -> None:
+def test_ginibre_dataset_spatial_coords_in_natural_disk(default_dataset: GinibreDataset) -> None:
+    """Eigenvalues live on D(0, sqrt(n)), the disk the circular law fills.
+
+    The dataset deliberately does *not* rescale to the unit disk: the kernel
+    used in training and sampling is GinibreDisk(R=sqrt(N)), and a unit-disk
+    dataset would describe a process with O(1) expected points while the model
+    assumed O(N). See ``_sample_ginibre_eigenvalues``.
+    """
+    n_events = 16
+    radius = n_events ** 0.5
     for seq in default_dataset:
         radii = seq.spatial_coords.norm(dim=-1)
-        assert (radii <= 1.0 + 1e-4).all(), "eigenvalues should lie within the unit disk"
+        assert (radii <= radius + 1e-4).all(), "eigenvalues should lie within D(0, sqrt(n))"
 
 
 def test_ginibre_dataset_marks_are_valid() -> None:
